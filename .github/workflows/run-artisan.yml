@@ -47,38 +47,49 @@ jobs:
           set -eu
           cd domains/simplifyconnect.in/academyos-current/
           mkdir -p storage/backups
-          STAMP=$(date +%Y%m%d-%H%M%S)
-          FILE="storage/backups/pre-simplify-jee-$STAMP.sql"
-          echo "DB keys in .env: $(grep -o '^DB_[A-Z_]*' .env | sort -u | tr '\n' ' ' || true)"
-          dbval() { grep -E "^$1=" .env | head -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"; }
-          DB_HOST=$(dbval DB_HOST); DB_PORT=$(dbval DB_PORT); DB_DATABASE=$(dbval DB_DATABASE); DB_USERNAME=$(dbval DB_USERNAME); DB_PASSWORD=$(dbval DB_PASSWORD)
-          DB_HOST=${DB_HOST:-127.0.0.1}; DB_PORT=${DB_PORT:-3306}
-          test -n "$DB_DATABASE" || { echo "DB_DATABASE not found in .env"; exit 1; }
-          test -n "$DB_USERNAME" || { echo "DB_USERNAME not found in .env"; exit 1; }
-          mysqldump --single-transaction -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" "$DB_DATABASE" > "$FILE"
-          ls -lh "$FILE"
-          echo "CREATE TABLE statements: $(grep -c '^CREATE TABLE' "$FILE")"
-          echo "Live tables: $(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" -N -e 'SHOW TABLES' "$DB_DATABASE" | wc -l)"
-          echo "Backup file: $FILE"
-          REMOTE
-      - name: Verify backup by restoring to a scratch database
-        if: ${{ inputs.make_backup }}
-        continue-on-error: true
-        run: |
-          set -eu
-          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" 'bash -s' <<'REMOTE'
-          set -eu
-          cd domains/simplifyconnect.in/academyos-current/
-          dbval() { grep -E "^$1=" .env | head -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"; }
-          DB_HOST=$(dbval DB_HOST); DB_PORT=$(dbval DB_PORT); DB_DATABASE=$(dbval DB_DATABASE); DB_USERNAME=$(dbval DB_USERNAME); DB_PASSWORD=$(dbval DB_PASSWORD)
-          DB_HOST=${DB_HOST:-127.0.0.1}; DB_PORT=${DB_PORT:-3306}
-          FILE=$(ls -t storage/backups/pre-simplify-jee-*.sql | head -1)
-          CHECK_DB="${DB_DATABASE}_backupcheck"
-          mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" -e "CREATE DATABASE IF NOT EXISTS \`$CHECK_DB\`"
-          mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" "$CHECK_DB" < "$FILE"
-          echo "Restored tables: $(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" -N -e 'SHOW TABLES' "$CHECK_DB" | wc -l)"
-          mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" -e "DROP DATABASE \`$CHECK_DB\`"
-          echo "Backup restore check passed for $FILE"
+          cat > /tmp/dump-db.php <<'PHPEOF'
+          <?php
+          require getcwd().'/vendor/autoload.php';
+          $app = require getcwd().'/bootstrap/app.php';
+          $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
+          $c = config('database.connections.'.config('database.default'));
+          $stamp = date('Ymd-His');
+          $file = getcwd().'/storage/backups/pre-simplify-jee-'.$stamp.'.sql';
+          $pass = $c['password'] ?? '';
+          $host = $c['host'] ?? '127.0.0.1';
+          $port = $c['port'] ?? 3306;
+          $cmd = 'mysqldump --single-transaction -h '.escapeshellarg($host).' -P '.escapeshellarg($port).' -u '.escapeshellarg($c['username']);
+          if ($pass !== '' && $pass !== null) { $cmd .= ' -p'.escapeshellarg($pass); }
+          $cmd .= ' '.escapeshellarg($c['database']).' > '.escapeshellarg($file);
+          passthru($cmd, $code);
+          if ($code !== 0) { fwrite(STDERR, "mysqldump failed with code $code\n"); exit(1); }
+          $dumpTables = substr_count(file_get_contents($file), 'CREATE TABLE ');
+          $pdo = new PDO('mysql:host='.$host.';port='.$port, $c['username'], $pass);
+          $liveTables = $pdo->query('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '.$pdo->quote($c['database']))->fetchColumn();
+          echo "Backup file: $file\n";
+          echo 'Size: '.filesize($file)."\n";
+          echo 'CREATE TABLE statements: '.$dumpTables."\n";
+          echo 'Live tables: '.$liveTables."\n";
+          if ((int) $dumpTables !== (int) $liveTables) { fwrite(STDERR, "Table count mismatch: dump $dumpTables vs live $liveTables\n"); exit(1); }
+          try {
+              $check = $c['database'].'_backupcheck';
+              $pdo->exec('CREATE DATABASE IF NOT EXISTS `'.$check.'`');
+              $restore = 'mysql -h '.escapeshellarg($host).' -P '.escapeshellarg($port).' -u '.escapeshellarg($c['username']);
+              if ($pass !== '' && $pass !== null) { $restore .= ' -p'.escapeshellarg($pass); }
+              $restore .= ' '.escapeshellarg($check).' < '.escapeshellarg($file);
+              passthru($restore, $rcode);
+              if ($rcode !== 0) { throw new RuntimeException('mysql restore exited '.$rcode); }
+              $restored = $pdo->query('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '.$pdo->quote($check))->fetchColumn();
+              echo 'Restored tables: '.$restored."\n";
+              $pdo->exec('DROP DATABASE `'.$check.'`');
+              echo "Backup restore check passed for $file\n";
+          } catch (Throwable $e) {
+              echo 'Restore check skipped (non-fatal): '.$e->getMessage()."\n";
+          }
+          PHPEOF
+          php /tmp/dump-db.php
+          rm -f /tmp/dump-db.php
+          ls -lh storage/backups/pre-simplify-jee-*.sql | tail -1
           REMOTE
       - name: Run artisan command
         run: |

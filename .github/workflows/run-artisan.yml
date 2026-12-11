@@ -7,7 +7,7 @@ on:
         required: true
         default: 'mock:create-simplify-jee simplify --dry-run'
       make_backup:
-        description: 'Take a MySQL backup before running the command'
+        description: 'Take a database backup before running the command'
         type: boolean
         default: true
 permissions:
@@ -47,49 +47,35 @@ jobs:
           set -eu
           cd domains/simplifyconnect.in/academyos-current/
           mkdir -p storage/backups
-          cat > /tmp/dump-db.php <<'PHPEOF'
+          cat > /tmp/backup-sqlite.php <<'PHPEOF'
           <?php
           require getcwd().'/vendor/autoload.php';
           $app = require getcwd().'/bootstrap/app.php';
           $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
           $c = config('database.connections.'.config('database.default'));
+          if (($c['driver'] ?? null) !== 'sqlite') { fwrite(STDERR, 'Expected sqlite driver, got '.($c['driver'] ?? 'none')."\n"); exit(1); }
+          $dbPath = $c['database'] ?? '';
+          if (!is_file($dbPath)) { fwrite(STDERR, "SQLite file not found: $dbPath\n"); exit(1); }
           $stamp = date('Ymd-His');
-          $file = getcwd().'/storage/backups/pre-simplify-jee-'.$stamp.'.sql';
-          $pass = $c['password'] ?? '';
-          $host = $c['host'] ?? '127.0.0.1';
-          $port = $c['port'] ?? 3306;
-          $cmd = 'mysqldump --single-transaction -h '.escapeshellarg($host).' -P '.escapeshellarg($port).' -u '.escapeshellarg($c['username']);
-          if ($pass !== '' && $pass !== null) { $cmd .= ' -p'.escapeshellarg($pass); }
-          $cmd .= ' '.escapeshellarg($c['database']).' > '.escapeshellarg($file);
-          passthru($cmd, $code);
-          if ($code !== 0) { fwrite(STDERR, "mysqldump failed with code $code\n"); exit(1); }
-          $dumpTables = substr_count(file_get_contents($file), 'CREATE TABLE ');
-          $pdo = new PDO('mysql:host='.$host.';port='.$port, $c['username'], $pass);
-          $liveTables = $pdo->query('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '.$pdo->quote($c['database']))->fetchColumn();
+          $file = getcwd().'/storage/backups/pre-simplify-jee-'.$stamp.'.sqlite';
+          $pdo = new PDO('sqlite:'.$dbPath);
+          $pdo->exec("VACUUM INTO '".str_replace("'", "''", $file)."'");
+          $size = filesize($file);
+          $check = new PDO('sqlite:'.$file);
+          $integrity = $check->query('PRAGMA integrity_check')->fetchColumn();
+          $liveTables = $pdo->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")->fetchColumn();
+          $backupTables = $check->query("SELECT COUNT(*) FROM sqlite_master WHERE type='table'")->fetchColumn();
           echo "Backup file: $file\n";
-          echo 'Size: '.filesize($file)."\n";
-          echo 'CREATE TABLE statements: '.$dumpTables."\n";
+          echo 'Size: '.$size."\n";
+          echo "Integrity: $integrity\n";
           echo 'Live tables: '.$liveTables."\n";
-          if ((int) $dumpTables !== (int) $liveTables) { fwrite(STDERR, "Table count mismatch: dump $dumpTables vs live $liveTables\n"); exit(1); }
-          try {
-              $check = $c['database'].'_backupcheck';
-              $pdo->exec('CREATE DATABASE IF NOT EXISTS `'.$check.'`');
-              $restore = 'mysql -h '.escapeshellarg($host).' -P '.escapeshellarg($port).' -u '.escapeshellarg($c['username']);
-              if ($pass !== '' && $pass !== null) { $restore .= ' -p'.escapeshellarg($pass); }
-              $restore .= ' '.escapeshellarg($check).' < '.escapeshellarg($file);
-              passthru($restore, $rcode);
-              if ($rcode !== 0) { throw new RuntimeException('mysql restore exited '.$rcode); }
-              $restored = $pdo->query('SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = '.$pdo->quote($check))->fetchColumn();
-              echo 'Restored tables: '.$restored."\n";
-              $pdo->exec('DROP DATABASE `'.$check.'`');
-              echo "Backup restore check passed for $file\n";
-          } catch (Throwable $e) {
-              echo 'Restore check skipped (non-fatal): '.$e->getMessage()."\n";
-          }
+          echo 'Backup tables: '.$backupTables."\n";
+          if ($integrity !== 'ok' || (int) $liveTables !== (int) $backupTables || $size <= 0) { fwrite(STDERR, "Backup integrity check failed\n"); exit(1); }
+          echo "Backup integrity check passed for $file\n";
           PHPEOF
-          php /tmp/dump-db.php
-          rm -f /tmp/dump-db.php
-          ls -lh storage/backups/pre-simplify-jee-*.sql | tail -1
+          php /tmp/backup-sqlite.php
+          rm -f /tmp/backup-sqlite.php
+          ls -lh storage/backups/pre-simplify-jee-*.sqlite
           REMOTE
       - name: Run artisan command
         run: |

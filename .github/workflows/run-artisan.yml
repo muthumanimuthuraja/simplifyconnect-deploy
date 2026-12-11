@@ -1,0 +1,87 @@
+name: Run artisan command on simplifyconnect.in
+on:
+  workflow_dispatch:
+    inputs:
+      artisan_command:
+        description: 'Artisan command to run (without "php artisan")'
+        required: true
+        default: 'mock:create-simplify-jee simplify --dry-run'
+      make_backup:
+        description: 'Take a MySQL backup before running the command'
+        type: boolean
+        default: true
+permissions:
+  contents: read
+concurrency:
+  group: simplifyconnect-deploy
+  cancel-in-progress: false
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up SSH key
+        env:
+          SSH_KEY: ${{ secrets.HOSTINGER_SSH_KEY }}
+          SSH_HOST: ${{ secrets.HOSTINGER_SSH_HOST }}
+          SSH_USER: ${{ secrets.HOSTINGER_SSH_USER }}
+          SSH_PORT: ${{ secrets.HOSTINGER_SSH_PORT }}
+        run: |
+          set -eu
+          TARGET="domains/simplifyconnect.in/academyos-current/"
+          case "$TARGET" in *simplifyconnect.in*) ;; *) echo 'Unsafe target'; exit 1;; esac
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -p "$SSH_PORT" "$SSH_HOST" >> ~/.ssh/known_hosts
+          {
+            echo "TARGET=$TARGET"
+            echo "SSH_HOST=$SSH_HOST"
+            echo "SSH_USER=$SSH_USER"
+            echo "SSH_PORT=$SSH_PORT"
+          } >> "$GITHUB_ENV"
+      - name: Back up live database
+        if: ${{ inputs.make_backup }}
+        run: |
+          set -eu
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" 'bash -s' <<'REMOTE'
+          set -eu
+          cd domains/simplifyconnect.in/academyos-current/
+          mkdir -p storage/backups
+          STAMP=$(date +%Y%m%d-%H%M%S)
+          FILE="storage/backups/pre-simplify-jee-$STAMP.sql"
+          set -a
+          . ./.env
+          set +a
+          mysqldump --single-transaction -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" "$DB_DATABASE" > "$FILE"
+          ls -lh "$FILE"
+          echo "CREATE TABLE statements: $(grep -c '^CREATE TABLE' "$FILE")"
+          echo "Live tables: $(mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" -N -e 'SHOW TABLES' "$DB_DATABASE" | wc -l)"
+          echo "Backup file: $FILE"
+          REMOTE
+      - name: Verify backup by restoring to a scratch database
+        if: ${{ inputs.make_backup }}
+        continue-on-error: true
+        run: |
+          set -eu
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" 'bash -s' <<'REMOTE'
+          set -eu
+          cd domains/simplifyconnect.in/academyos-current/
+          set -a
+          . ./.env
+          set +a
+          FILE=$(ls -t storage/backups/pre-simplify-jee-*.sql | head -1)
+          CHECK_DB="${DB_DATABASE}_backupcheck"
+          mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" -e "CREATE DATABASE IF NOT EXISTS \`$CHECK_DB\`"
+          mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" "$CHECK_DB" < "$FILE"
+          echo "Restored tables: $(mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" -N -e 'SHOW TABLES' "$CHECK_DB" | wc -l)"
+          mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" -e "DROP DATABASE \`$CHECK_DB\`"
+          echo "Backup restore check passed for $FILE"
+          REMOTE
+      - name: Run artisan command
+        run: |
+          set -eu
+          ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" 'bash -s' <<'REMOTE'
+          set -eu
+          cd domains/simplifyconnect.in/academyos-current/
+          php artisan ${{ inputs.artisan_command }}
+          REMOTE

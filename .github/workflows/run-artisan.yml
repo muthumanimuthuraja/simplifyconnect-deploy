@@ -49,13 +49,16 @@ jobs:
           mkdir -p storage/backups
           STAMP=$(date +%Y%m%d-%H%M%S)
           FILE="storage/backups/pre-simplify-jee-$STAMP.sql"
-          set -a
-          . ./.env
-          set +a
-          mysqldump --single-transaction -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" "$DB_DATABASE" > "$FILE"
+          echo "DB keys in .env: $(grep -o '^DB_[A-Z_]*' .env | sort -u | tr '\n' ' ' || true)"
+          dbval() { grep -E "^$1=" .env | head -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"; }
+          DB_HOST=$(dbval DB_HOST); DB_PORT=$(dbval DB_PORT); DB_DATABASE=$(dbval DB_DATABASE); DB_USERNAME=$(dbval DB_USERNAME); DB_PASSWORD=$(dbval DB_PASSWORD)
+          DB_HOST=${DB_HOST:-127.0.0.1}; DB_PORT=${DB_PORT:-3306}
+          test -n "$DB_DATABASE" || { echo "DB_DATABASE not found in .env"; exit 1; }
+          test -n "$DB_USERNAME" || { echo "DB_USERNAME not found in .env"; exit 1; }
+          mysqldump --single-transaction -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" "$DB_DATABASE" > "$FILE"
           ls -lh "$FILE"
           echo "CREATE TABLE statements: $(grep -c '^CREATE TABLE' "$FILE")"
-          echo "Live tables: $(mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" -N -e 'SHOW TABLES' "$DB_DATABASE" | wc -l)"
+          echo "Live tables: $(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" -N -e 'SHOW TABLES' "$DB_DATABASE" | wc -l)"
           echo "Backup file: $FILE"
           REMOTE
       - name: Verify backup by restoring to a scratch database
@@ -66,15 +69,15 @@ jobs:
           ssh -i ~/.ssh/deploy_key -p "$SSH_PORT" "$SSH_USER@$SSH_HOST" 'bash -s' <<'REMOTE'
           set -eu
           cd domains/simplifyconnect.in/academyos-current/
-          set -a
-          . ./.env
-          set +a
+          dbval() { grep -E "^$1=" .env | head -1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"; }
+          DB_HOST=$(dbval DB_HOST); DB_PORT=$(dbval DB_PORT); DB_DATABASE=$(dbval DB_DATABASE); DB_USERNAME=$(dbval DB_USERNAME); DB_PASSWORD=$(dbval DB_PASSWORD)
+          DB_HOST=${DB_HOST:-127.0.0.1}; DB_PORT=${DB_PORT:-3306}
           FILE=$(ls -t storage/backups/pre-simplify-jee-*.sql | head -1)
           CHECK_DB="${DB_DATABASE}_backupcheck"
-          mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" -e "CREATE DATABASE IF NOT EXISTS \`$CHECK_DB\`"
-          mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" "$CHECK_DB" < "$FILE"
-          echo "Restored tables: $(mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" -N -e 'SHOW TABLES' "$CHECK_DB" | wc -l)"
-          mysql -h "$DB_HOST" -P "${DB_PORT:-3306}" -u "$DB_USERNAME" -p"$DB_PASSWORD" -e "DROP DATABASE \`$CHECK_DB\`"
+          mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" -e "CREATE DATABASE IF NOT EXISTS \`$CHECK_DB\`"
+          mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" "$CHECK_DB" < "$FILE"
+          echo "Restored tables: $(mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" -N -e 'SHOW TABLES' "$CHECK_DB" | wc -l)"
+          mysql -h "$DB_HOST" -P "$DB_PORT" -u "$DB_USERNAME" -p"$DB_PASSWORD" -e "DROP DATABASE \`$CHECK_DB\`"
           echo "Backup restore check passed for $FILE"
           REMOTE
       - name: Run artisan command
